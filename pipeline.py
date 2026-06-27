@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
@@ -20,8 +21,9 @@ API_KEY = "lm-studio"
 # Set to 1 for strict sequential processing.
 CONCURRENCY = 1
 
-# Checkpoint frequency: Save progress to disk every N hadiths.
-CHECKPOINT_INTERVAL = 10
+# Checkpoint frequency: Save progress to disk after every N hadiths.
+# Set to 1 to save hadith-wise (immediately after each hadith is completed).
+CHECKPOINT_INTERVAL = 1
 
 # Max retries for API requests before pausing the script.
 MAX_API_RETRIES = 5
@@ -33,16 +35,16 @@ SYSTEM_PROMPT = """You are an expert Urdu-to-Hindi transliteration engine specia
 Your sole task is to convert the given Urdu text (written in Perso-Arabic Nastaliq script) into Hindi script (Devanagari) phonetically.
 
 CRITICAL RULES:
-1. DO NOT translate words into Hindi synonyms. You must preserve the Urdu/Arabic/Persian vocabulary exactly as it is spoken.
+1. STATELESS EXECUTION: Treat each request as completely independent. Do not reference, store, or carry over any context, characters, or details from previous hadiths. Every input is an isolated task.
+2. DO NOT translate words into Hindi synonyms or English words. You must preserve the Urdu/Arabic/Persian vocabulary exactly as it is spoken.
    - Keep Urdu vocabulary intact.
    - Example: Keep 'اللہ' as 'अल्लाह' (NOT 'ईश्वर' or 'भगवान').
-   - Example: Keep 'حدیث' as 'हदीस' (NOT 'कथन').
-   - Example: Keep 'کتاب' as 'किताब' (NOT 'पुस्तक').
-   - Example: Keep 'عورت' as 'औरत' (NOT 'स्त्री').
-   - Example: Keep 'دنیا' as 'दुनिया' (NOT 'संसार').
-   - Example: Keep 'شادی' as 'शादी' (NOT 'विवाह').
-
-2. Use Devanagari NUKTAS (dots under characters) to represent specific Urdu/Arabic/Persian sounds accurately:
+   - Example: Keep 'حدیث' as 'हदीस' (NOT 'कथन' or 'Hadith').
+   - Example: Keep 'کتاب' as 'किताब' (NOT 'पुस्तक' or 'Book').
+   - Example: Keep 'عورت' as 'औरत' (NOT 'स्त्री' or 'Woman').
+   - Example: Keep 'دنیا' as 'दुनिया' (NOT 'संसार' or 'World').
+3. ONLY RETURN DEVANAGARI HINDI TEXT. Do not output any English letters, conversational filler, markdown formatting (like ```devanagari or ```hindi), explanations, quotes, or introductory/concluding text.
+4. Use Devanagari NUKTAS (dots under characters) to represent specific Urdu/Arabic/Persian sounds accurately:
    - 'ز', 'ذ', 'ض', 'ظ' -> 'ज़' (za)
    - 'خ' -> 'ख़' (kha)
    - 'غ' -> 'ग़' (gha)
@@ -50,7 +52,7 @@ CRITICAL RULES:
    - 'ف' -> 'फ़' (fa)
    - Do NOT omit nuktas. They are critical for the correct spelling and pronunciation of Urdu words in Devanagari.
 
-3. Islamic Names & Terminology Reference:
+5. Islamic Names & Terminology Reference:
    - 'وحی' (Revelation) -> 'वही'
    - 'غار حرا' -> 'ग़ार-ए-हिरा'
    - 'جبرائیل' -> 'जिब्रईल' (or 'जिब्राईल')
@@ -60,11 +62,11 @@ CRITICAL RULES:
    - 'عمر' -> 'उमर'
    - 'عثمان' -> 'उस्मान'
    - 'علی' -> 'अली'
-   - 'بخاری' -> 'बुख़ारी'
+   - 'بخاری' -> 'बुख़اری'
    - 'نبی کریم' -> 'नबी करीम'
    - 'رسول اللہ' -> 'रसूल अल्लाह'
 
-4. Transliterate standard Islamic honorifics to their common phonetic Hindi representations:
+6. Transliterate standard Islamic honorifics to their common phonetic Hindi representations:
    - 'صلی اللہ علیہ وسلم' -> 'सल्लल्लाहु अलैहि वसल्लम'
    - 'رضی اللہ عنہ' -> 'रज़ियल्लाहु अन्हु'
    - 'رضی اللہ عنہا' -> 'रज़ियल्लाहु अन्हा'
@@ -72,8 +74,7 @@ CRITICAL RULES:
    - 'رضی اللہ عنہم' -> 'रज़ियल्लाहु अन्हुम'
    - 'عزوجل' -> 'अज़्ज़ा व जल'
 
-5. Maintain all punctuation, brackets, parentheses, and numbers exactly as they are in the input.
-6. DO NOT add any conversational filler, markdown formatting (like ```devanagari or ```hindi), explanations, quotes, or introductory/concluding text. Only output the raw Devanagari transliteration of the provided text."""
+7. Maintain all punctuation, brackets, parentheses, and numbers exactly as they are in the input."""
 
 FEW_SHOT_MESSAGES = [
     {
@@ -145,8 +146,10 @@ def atomic_save(data, filepath):
 
 def clean_llm_response(text):
     """
-    Cleans response text from the LLM, removing markdown code blocks,
-    spurious quotes, and introductory helper phrases.
+    Cleans response text from the LLM. It extracts lines containing Devanagari
+    characters, strips markdown wrappers, quotes, and removes any hallucinatory
+    English prefix tags (e.g. 'Transliteration:', 'Hindi:') to ensure only the
+    pure Hindi-transliterated text is returned.
     """
     if not text:
         return ""
@@ -170,18 +173,22 @@ def clean_llm_response(text):
     while len(text) > 1 and text[0] in quotes and text[-1] in quotes:
         text = text[1:-1].strip()
         
-    # 3. Strip common hallucinatory prefixes
-    prefixes = [
-        "transliteration:", "transliteration in hindi:", "transliteration in devanagari:",
-        "hindi transliteration:", "devanagari transliteration:", "hindi:", "devanagari:",
-        "transliterated text:", "here is the transliteration:", "here is the text in devanagari:"
-    ]
-    text_lower = text.lower()
-    for prefix in prefixes:
-        if text_lower.startswith(prefix):
-            text = text[len(prefix):].strip()
-            break
+    # 3. Filter lines to keep only Devanagari text and strip leading English/Latin tags
+    lines = text.split("\n")
+    cleaned_lines = []
+    for line in lines:
+        # Check if the line contains Devanagari characters (range \u0900-\u097F)
+        has_devanagari = any(ord(char) >= 0x0900 and ord(char) <= 0x097F for char in line)
+        if has_devanagari:
+            # Strip any leading Latin/English prefixes, colons, hyphens, and spaces
+            line_cleaned = re.sub(r'^[a-zA-Z\s\-\:]+', '', line).strip()
+            # Strip any trailing Latin chatter
+            line_cleaned = re.sub(r'[a-zA-Z\s\-\:]+$', '', line_cleaned).strip()
+            cleaned_lines.append(line_cleaned)
             
+    if cleaned_lines:
+        text = "\n".join(cleaned_lines).strip()
+        
     return text.strip()
 
 
@@ -272,7 +279,7 @@ def worker(idx, hadith, client_instance, model_name, output_data, total_unproces
         if current_count % CHECKPOINT_INTERVAL == 0:
             with save_lock:
                 atomic_save(output_data, OUTPUT_FILE)
-                print("Checkpoint saved.")
+                print("Hadith-wise checkpoint saved.")
                 
     except Exception as e:
         print(f"\n[CRITICAL] Error in thread processing Hadith {hadith.get('hadithnumber')}: {e}")
